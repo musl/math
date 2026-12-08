@@ -9,6 +9,7 @@
 #   * Factoring and finite-field discrete logs: CADO-NFS
 #   * Groebner bases: msolve (Sage detects it automatically)
 #   * Real primitives and CTF plumbing: PyCryptodome, pwntools
+#   * Lean 4 + Mathlib: %%lean cells in notebooks (%load_ext lean_magic), lean-mathlib for files
 #
 # Everything you care about lives under /data (bind-mounted by docker-compose.yaml):
 #   /data/          your notebooks / git repo; Jupyter's file-browser root
@@ -179,19 +180,20 @@ COPY --chmod=0755 <<'EOF' /usr/local/bin/lean-mathlib
 #!/usr/bin/env bash
 # Run Lean with the image's Mathlib on the search path, e.g. `lean-mathlib Proof.lean`
 # to check a file, or `lean-mathlib --run Main.lean` to run its `main`.
-LEAN_PATH="$(cat /opt/lean/lab/.lean-path)${LEAN_PATH:+:$LEAN_PATH}" exec lean "$@"
+export LEAN_PATH="$(cat /opt/lean/lab/.lean-path)${LEAN_PATH:+:$LEAN_PATH}"
+exec lean "$@"
 EOF
 
 # Register the magic's folder with Python, then compile the example and load Mathlib
 # through the REPL. A Lean/Mathlib bump that breaks either fails the build here.
 RUN set -eux; \
-    python -c 'import site; print("/opt/lean/python")' \
-        > "$(python -c 'import site; print(site.getsitepackages()[0])')/lean-lab.pth"; \
+    echo /opt/lean/python > "$(python -c 'import site; print(site.getsitepackages()[0])')/lean-lab.pth"; \
     python -c 'import lean_magic'; \
     lean-mathlib /opt/lean/examples/Pythagoras.lean; \
-    printf '{"cmd": "import Mathlib"}\n\n' \
-        | LEAN_PATH="$(cat /opt/lean/lab/.lean-path)" /opt/lean/repl/.lake/build/bin/repl \
-        | grep -q '"env": 0'
+    printf '{"cmd": "import Mathlib"}\n\n' > /tmp/req.json; \
+    LEAN_PATH="$(cat /opt/lean/lab/.lean-path)" /opt/lean/repl/.lake/build/bin/repl < /tmp/req.json > /tmp/repl.out; \
+    grep -q '"env": 0' /tmp/repl.out; \
+    rm /tmp/req.json /tmp/repl.out
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/start-math-lab
 #!/usr/bin/env bash
@@ -222,15 +224,27 @@ echo "math-lab: open http://localhost:${LAB_PORT:-8888}/lab?token=${JUPYTER_TOKE
 exec jupyter lab "$@"
 EOF
 
+# --- Command-line extras from Debian -------------------------------------------
+# One apt install; --no-install-recommends keeps graphical dependencies out.
+# ca-certificates lets Debian's git use HTTPS. PATH is reset for apt so package
+# scripts run Debian's tools, not the activated conda env's.
+USER root
+RUN env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c '\
+        apt-get update \
+        && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates git tmux vim pv rsync figlet cowsay \
+        && rm -rf /var/lib/apt/lists/*'
+USER $MAMBA_USER
+
 # Container dotfiles live in the bind mount. The Jupyter runtime dir (sockets,
-# connection files) and caches stay container-local.
+# connection files) and caches stay container-local. /usr/games holds cowsay.
 ENV DATA_DIR=/data \
     HOME=/data/.state/home \
     PYTHONUSERBASE=/data/.state/home/.local \
     JUPYTER_RUNTIME_DIR=/tmp/jupyter-runtime \
     XDG_CACHE_HOME=/tmp/cache \
     USER=mathlab \
-    PATH=/data/.state/home/.local/bin:${MAMBA_ROOT_PREFIX}/bin:${PATH}
+    PATH=/data/.state/home/.local/bin:${MAMBA_ROOT_PREFIX}/bin:${PATH}:/usr/games
 
 WORKDIR /data
 EXPOSE 8888
