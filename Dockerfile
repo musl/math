@@ -236,6 +236,21 @@ RUN env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sh -c 
         && rm -rf /var/lib/apt/lists/*'
 USER $MAMBA_USER
 
+# --- JupyterLab: widget messages on the kernel's main thread --------------------
+# Since 4.4, JupyterLab sends widget messages (sliders, @interact) to a kernel
+# subshell, which ipykernel 7 runs in a second thread. Sage is not thread-safe:
+# PARI's stack exists only in the main thread, so a callback that touches PARI
+# (primes(), factor(), ...) segfaults. This restores the pre-4.4 behaviour. It sets
+# the default only; Settings Editor > Kernels still overrides it. The schema check
+# fails the build if a JupyterLab upgrade renames the setting.
+RUN set -eux; \
+    lab="${MAMBA_ROOT_PREFIX}/share/jupyter/lab"; \
+    python -c 'import json, sys; json.load(open(sys.argv[1]))["properties"]["commsOverSubshells"]' \
+        "$lab/schemas/@jupyterlab/apputils-extension/kernels-settings.json"; \
+    mkdir -p "$lab/settings/overrides.d"; \
+    printf '%s\n' '{"@jupyterlab/apputils-extension:kernels-settings": {"commsOverSubshells": "disabled"}}' \
+        > "$lab/settings/overrides.d/math-lab.json"
+
 # Container dotfiles live in the bind mount. The Jupyter runtime dir (sockets,
 # connection files) and caches stay container-local. /usr/games holds cowsay.
 ENV DATA_DIR=/data \
