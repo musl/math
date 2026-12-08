@@ -1,0 +1,48 @@
+# math-lab: SageMath + JupyterLab for number theory and cryptography.
+#
+#   docker compose up -d                  # first run builds the image (CADO-NFS takes a while)
+#   docker compose logs lab | grep token  # login URL; the token also sits in data/.state/jupyter-token
+#
+# Optional .env next to this file:
+#   UID=1000 / GID=1000   on Linux, set these to your own `id -u` / `id -g`
+#   LAB_PORT=8888         host port
+#   JUPYTER_TOKEN=...     pick your own token instead of the generated one
+
+name: math-lab
+
+services:
+  lab:
+    build:
+      context: .
+      # Pin or bump upstream sources here, then: docker compose build --pull
+      # args:
+      #   SAGE_VERSION: "10.10"
+      #   MSOLVE_REF: v0.11.0
+      #   CADO_REF: master
+    image: math-lab:sage-10.10
+    # Run as your host user so files in the bind mount stay yours.
+    user: "${UID:-1000}:${GID:-1000}"
+    init: true                  # reap the many helper processes CADO-NFS spawns
+    shm_size: 2gb               # multiprocessing (G6K, CADO-NFS) uses /dev/shm
+    ports:
+      - "127.0.0.1:${LAB_PORT:-8888}:8888"   # localhost only
+    environment:
+      LAB_PORT: ${LAB_PORT:-8888}
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-}
+      # Commit identity, if you'd rather not set it in the Git panel on first commit:
+      # GIT_AUTHOR_NAME: Your Name
+      # GIT_AUTHOR_EMAIL: you@example.com
+      # GIT_COMMITTER_NAME: Your Name
+      # GIT_COMMITTER_EMAIL: you@example.com
+    volumes:
+      - ${HOME}/Documents/math/data:/data
+      # To push over SSH from the Git panel, uncomment (keys stay read-only):
+      # - ${HOME}/.ssh:/data/.state/home/.ssh:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/opt/conda/bin/python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/api', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 90s
+      retries: 3
