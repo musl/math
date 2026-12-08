@@ -1,44 +1,51 @@
-# math-lab: SageMath + JupyterLab for number theory and cryptography.
+# yamllint disable rule:line-length
 #
+# Usage:
 #   docker compose up -d                  # first run builds the image (CADO-NFS takes a while)
 #   docker compose logs lab | grep token  # login URL; the token also sits in data/.state/jupyter-token
 #
-# Optional .env next to this file:
-#   UID=1000 / GID=1000   on Linux, set these to your own `id -u` / `id -g`
+# Optional variables for `.env`:
 #   LAB_PORT=8888         host port
-#   JUPYTER_TOKEN=...     pick your own token instead of the generated one
-
-name: math-lab
-
+#   JUPYTER_TOKEN=YOUR_TOKEN     pick your own token instead of the generated one
+---
+name: math
 services:
   lab:
     build:
       context: .
-      # Pin or bump upstream sources here, then: docker compose build --pull
-      # args:
-      #   SAGE_VERSION: "10.10"
-      #   MSOLVE_REF: v0.11.0
-      #   CADO_REF: master
+      # Pin upstream versions here.
+      # After updating them, run: `docker compose build --pull`
+      args:
+        SAGE_VERSION: "10.10"
+        MSOLVE_REF: v0.11.0
+        CADO_REF: master
+
+    # This needs to match the version pin in `args`.
     image: math-lab:sage-10.10
-    # Run as your host user so files in the bind mount stay yours.
+
+    # Run as your host user so files in the bind are properly created as your UID/GID. This defaults to what is in .env.
     user: "${UID:-1000}:${GID:-1000}"
-    init: true                  # reap the many helper processes CADO-NFS spawns
-    shm_size: 2gb               # multiprocessing (G6K, CADO-NFS) uses /dev/shm
+
+    # reap the many helper processes CADO-NFS spawns
+    init: true
+
+    # G6K and CADO-NFS use /dev/shm
+    shm_size: 2gb
+
     ports:
-      - "127.0.0.1:${LAB_PORT:-8888}:8888"   # localhost only
+      - "127.0.0.1:${LAB_PORT:-8888}:8888"
+
     environment:
       LAB_PORT: ${LAB_PORT:-8888}
-      JUPYTER_TOKEN: ${JUPYTER_TOKEN:-}
-      # Commit identity, if you'd rather not set it in the Git panel on first commit:
-      # GIT_AUTHOR_NAME: Your Name
-      # GIT_AUTHOR_EMAIL: you@example.com
-      # GIT_COMMITTER_NAME: Your Name
-      # GIT_COMMITTER_EMAIL: you@example.com
+      JUPYTER_TOKEN: "${JUPYTER_TOKEN:-}"
+      GIT_SSH_COMMAND: "ssh -i '/data/.state/home/.ssh/${SSH_ID_FILENAME:-id_ed25519}' -o IdentitiesOnly=yes"
+
     volumes:
-      - ${HOME}/Documents/math/data:/data
-      # To push over SSH from the Git panel, uncomment (keys stay read-only):
-      # - ${HOME}/.ssh:/data/.state/home/.ssh:ro
+      - "${HOME}/Documents/math/data:/data"
+      - "${HOME}/.ssh/${SSH_ID_FILENAME:-id_ed25519}:/data/.state/home/.ssh/${SSH_ID_FILENAME:-id_ed25519}:ro"
+
     restart: unless-stopped
+
     healthcheck:
       test: ["CMD", "/opt/conda/bin/python", "-c",
              "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8888/api', timeout=5)"]

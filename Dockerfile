@@ -67,12 +67,24 @@ RUN set -eux; \
     latticegen q 20 10 20 b > /tmp/b.txt; flatter -q /tmp/b.txt > /dev/null; rm /tmp/b.txt
 
 # --- G6K: lattice sieving (built against Sage's fplll/fpylll) ----------------
+# On arm64, G6K uses its portable GCC-vector code. Two source fixes make that build:
+#   - its two <immintrin.h> includes are x86-only; guard them
+#   - aligned(16) on its vector typedefs crashes aarch64 GCC 14-16 (internal compiler
+#     error in aarch64_function_arg_alignment); 16 bytes is already the default
+#     alignment there, so dropping it changes no layout
+# x86 builds are left untouched. The final check runs a real sieve, not just an import.
 RUN set -eux; \
     git clone --depth 1 --branch "${G6K_REF}" https://github.com/fplll/g6k /tmp/g6k; \
     cd /tmp/g6k; \
+    case "$(uname -m)" in \
+      x86_64|i?86) ;; \
+      *) sed -i 's@^#include <immintrin.h>@#if defined(__x86_64__) || defined(__i386__)\n#include <immintrin.h>\n#endif@' \
+             kernel/simd.h kernel/bdgl_sieve.cpp; \
+         sed -i 's@, aligned(16)))@))@' kernel/simd.h ;; \
+    esac; \
     pip install --no-build-isolation --no-deps --no-cache-dir .; \
     cd /; rm -rf /tmp/g6k; \
-    python -c "import g6k"
+    python -c "from fpylll import IntegerMatrix, LLL, FPLLL; from g6k import Siever; FPLLL.set_random_seed(1); A = LLL.reduction(IntegerMatrix.random(40, 'qary', k=20, bits=20)); g = Siever(A); g.initialize_local(0, 0, 40); g(alg='gauss'); assert len(g) > 0"
 
 # --- lattice-estimator: LWE/NTRU/SIS attack-cost estimates -------------------
 RUN pip install --no-deps --no-cache-dir \
@@ -118,6 +130,68 @@ RUN set -eux; \
       '  "ServerApp": {"root_dir": "/data", "ip": "0.0.0.0", "port": 8888, "open_browser": false},' \
       '  "MappingKernelManager": {"default_kernel_name": "sagemath"}' \
       '}' > "${MAMBA_ROOT_PREFIX}/etc/jupyter/jupyter_server_config.json"
+
+# --- Lean 4 + Mathlib ----------------------------------------------------------
+# elan (Lean's toolchain manager) with one toolchain; a Lake project holding Mathlib
+# and its prebuilt .olean cache (~5 GB); the Lean REPL behind the %%lean cell magic.
+# LEAN_VERSION must be a tag that exists for Lean, Mathlib and the REPL alike.
+# Declared here, not at the top, so changing it only rebuilds the Lean layers.
+ARG LEAN_VERSION=v4.36.0
+ENV ELAN_HOME=/opt/elan \
+    PATH=/opt/elan/bin:${PATH}
+USER root
+RUN mkdir -p /opt/elan /opt/lean && chown "${MAMBA_USER}:${MAMBA_USER}" /opt/elan /opt/lean
+USER $MAMBA_USER
+
+# Toolchains dir is world-writable so a project pinning another Lean version can still
+# install it at runtime (into the container layer; re-downloaded after a rebuild).
+RUN set -eux; \
+    cd /tmp; \
+    curl -sSfL -o elan.tar.gz \
+        "https://github.com/leanprover/elan/releases/latest/download/elan-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+    tar -xzf elan.tar.gz; \
+    ./elan-init -y --no-modify-path --default-toolchain "leanprover/lean4:${LEAN_VERSION}"; \
+    rm -f elan.tar.gz elan-init; \
+    chmod -R a+rwX "${ELAN_HOME}"; \
+    lean --version
+
+# Mathlib with its prebuilt cache. .lean-path records the search path, so the REPL
+# and lean-mathlib can find Mathlib without running lake at runtime.
+RUN set -eux; \
+    mkdir -p /opt/lean/lab; \
+    cd /opt/lean/lab; \
+    printf 'name = "lab"\n\n[[require]]\nname = "mathlib"\ngit = "https://github.com/leanprover-community/mathlib4"\nrev = "%s"\n' \
+        "${LEAN_VERSION}" > lakefile.toml; \
+    echo "leanprover/lean4:${LEAN_VERSION}" > lean-toolchain; \
+    MATHLIB_NO_CACHE_ON_UPDATE=1 lake update; \
+    lake exe cache get; \
+    lake env printenv LEAN_PATH > .lean-path
+
+RUN set -eux; \
+    git clone --depth 1 --branch "${LEAN_VERSION}" https://github.com/leanprover-community/repl /opt/lean/repl; \
+    cd /opt/lean/repl; \
+    lake build
+
+# %%lean magic (load with %load_ext lean_magic), lean-mathlib, and the README example.
+COPY lean/lean_magic.py /opt/lean/python/lean_magic.py
+COPY lean/Pythagoras.lean /opt/lean/examples/Pythagoras.lean
+COPY --chmod=0755 <<'EOF' /usr/local/bin/lean-mathlib
+#!/usr/bin/env bash
+# Run Lean with the image's Mathlib on the search path, e.g. `lean-mathlib Proof.lean`
+# to check a file, or `lean-mathlib --run Main.lean` to run its `main`.
+LEAN_PATH="$(cat /opt/lean/lab/.lean-path)${LEAN_PATH:+:$LEAN_PATH}" exec lean "$@"
+EOF
+
+# Register the magic's folder with Python, then compile the example and load Mathlib
+# through the REPL. A Lean/Mathlib bump that breaks either fails the build here.
+RUN set -eux; \
+    python -c 'import site; print("/opt/lean/python")' \
+        > "$(python -c 'import site; print(site.getsitepackages()[0])')/lean-lab.pth"; \
+    python -c 'import lean_magic'; \
+    lean-mathlib /opt/lean/examples/Pythagoras.lean; \
+    printf '{"cmd": "import Mathlib"}\n\n' \
+        | LEAN_PATH="$(cat /opt/lean/lab/.lean-path)" /opt/lean/repl/.lake/build/bin/repl \
+        | grep -q '"env": 0'
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/start-math-lab
 #!/usr/bin/env bash
